@@ -138,6 +138,15 @@ public:
         DDR4_2Gb_x4,   DDR4_2Gb_x8,   DDR4_2Gb_x16,
         DDR4_4Gb_x4,   DDR4_4Gb_x8,   DDR4_4Gb_x16,
         DDR4_8Gb_x4,   DDR4_8Gb_x8,   DDR4_8Gb_x16,
+        // HMM custom sizes: max_address = channel_width/8 * 4BG * 4banks * rows * 1024cols
+        // After set_channel_number(1), set_rank_number(1):
+        //   8MB  => rows=64,  16MB => rows=128, 32MB => rows=256, 64MB => rows=512
+        //   4GB  => rows=32768 (same die as DDR4_4Gb_x8)
+        DDR4_HMM_8MB,
+        DDR4_HMM_16MB,
+        DDR4_HMM_32MB,
+        DDR4_HMM_64MB,
+        DDR4_HMM_4GB,
         MAX
     };
 
@@ -148,7 +157,13 @@ public:
     } org_table[int(Org::MAX)] = {
         {2<<10,  4, {0, 0, 4, 4, 1<<15, 1<<10}}, {2<<10,  8, {0, 0, 4, 4, 1<<14, 1<<10}}, {2<<10, 16, {0, 0, 2, 4, 1<<14, 1<<10}},
         {4<<10,  4, {0, 0, 4, 4, 1<<16, 1<<10}}, {4<<10,  8, {0, 0, 4, 4, 1<<15, 1<<10}}, {4<<10, 16, {0, 0, 2, 4, 1<<15, 1<<10}},
-        {8<<10,  4, {0, 0, 4, 4, 1<<17, 1<<10}}, {8<<10,  8, {0, 0, 4, 4, 1<<16, 1<<10}}, {8<<10, 16, {0, 0, 2, 4, 1<<16, 1<<10}}
+        {8<<10,  4, {0, 0, 4, 4, 1<<17, 1<<10}}, {8<<10,  8, {0, 0, 4, 4, 1<<16, 1<<10}}, {8<<10, 16, {0, 0, 2, 4, 1<<16, 1<<10}},
+        // HMM DRAM tiers (rows chosen to hit target capacity with 1ch/1rank/4BG/4banks/1024cols)
+        {0, 8, {0, 0, 4, 4,    64, 1<<10}},  // DDR4_HMM_8MB
+        {0, 8, {0, 0, 4, 4,   128, 1<<10}},  // DDR4_HMM_16MB
+        {0, 8, {0, 0, 4, 4,   256, 1<<10}},  // DDR4_HMM_32MB
+        {0, 8, {0, 0, 4, 4,   512, 1<<10}},  // DDR4_HMM_64MB
+        {4<<10, 8, {0, 0, 4, 4, 1<<15, 1<<10}},  // DDR4_HMM_4GB (SCM, = DDR4_4Gb_x8 die)
     }, org_entry;
 
     void set_channel_number(int channel);
@@ -162,6 +177,9 @@ public:
         DDR4_2133P, DDR4_2133R,
         DDR4_2400R, DDR4_2400U,
         DDR4_3200,
+        // HMM timing presets (PARL paper Table 5, both at DDR4-2400 clock)
+        DDR4_HMM_DRAM,  // CL=18 RCD=18 RP=18 WR=18 CWL=12 FAW=26 RAS=39
+        DDR4_HMM_SCM,   // CL=66 RCD=66 RP=18 WR=180 CWL=12 FAW=104 RAS=66
         MAX
     };
 
@@ -196,8 +214,12 @@ public:
         {2133, (400.0/3)*8, (3/0.4)/8, 4, 4, 6, 2, 16, 16, 16, 11, 36, 52, 8, 3, 8, 16, 0, 0, 0, 0, 0, 6, 7, 0, 7, 0, 0},
         {2400, (400.0/3)*9, (3/0.4)/9, 4, 4, 6, 2, 16, 16, 16, 12, 39, 55, 9, 3, 9, 18, 0, 0, 0, 0, 0, 6, 8, 0, 7, 0, 0},
         {2400, (400.0/3)*9, (3/0.4)/9, 4, 4, 6, 2, 18, 18, 18, 12, 39, 57, 9, 3, 9, 18, 0, 0, 0, 0, 0, 6, 8, 0, 7, 0, 0},
-        {3200, 1600, 0.625, prefetch_size/2/*DDR*/, 4,     10,   2,    22, 22,  22, 16,  56,  78, 12,  4,    12,   24, 8,    10,   40,  0,   0,    8,  10, 0,     8,     0,  0}
+        {3200, 1600, 0.625, prefetch_size/2/*DDR*/, 4,     10,   2,    22, 22,  22, 16,  56,  78, 12,  4,    12,   24, 8,    10,   40,  0,   0,    8,  10, 0,     8,     0,  0},
         //rate, freq, tCK,  nBL,           nCCDS  nCCDL nRTRS nCL nRCD nRP nCWL nRAS nRC nRTP nWTRS nWTRL nWR nRRDS nRRDL nFAW nRFC nREFI nPD nXP nXPDLL nCKESR nXS nXSDLL
+        // HMM DRAM: DDR4-2400 clock, PARL paper Table 5 DRAM timing
+        {2400, (400.0/3)*9, (3/0.4)/9, 4, 4, 6, 2, 18, 18, 18, 12, 39, 57, 9, 3, 9, 18, 0, 0, 26, 0, 0, 6, 8, 0, 7, 0, 0},
+        // HMM SCM:  DDR4-2400 clock, PARL paper Table 5 SCM timing (nRC = nRAS+nRP = 66+18 = 84)
+        {2400, (400.0/3)*9, (3/0.4)/9, 4, 4, 6, 2, 66, 66, 18, 12, 66, 84, 9, 3, 9,180, 0, 0,104, 0, 0, 6, 8, 0, 7, 0, 0}
     }, speed_entry;
 
     int read_latency;
