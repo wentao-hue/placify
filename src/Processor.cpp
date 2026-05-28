@@ -212,6 +212,7 @@ void Core::tick()
 {
     clk++;
 
+    long original_bubble_cnt = bubble_cnt; // store original value
     if(first_level_cache != nullptr)
         first_level_cache->tick();
 
@@ -242,6 +243,8 @@ void Core::tick()
         if (inserted == window.ipc) return;
         if (window.is_full()) return;
 
+        // memory.set_bubble_count(bubble_cnt); // new added
+        memory.set_bubble_count(original_bubble_cnt);  
         Request req(req_addr, req_type, callback, id);
         if (!send(req)) return;
 
@@ -251,6 +254,8 @@ void Core::tick()
     else {
         // write request
         assert(req_type == Request::Type::WRITE);
+        memory.set_bubble_count(bubble_cnt); // new added
+        memory.set_bubble_count(original_bubble_cnt);  
         Request req(req_addr, req_type, callback, id);
         if (!send(req)) return;
         cpu_inst++;

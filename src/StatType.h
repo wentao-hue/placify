@@ -1,3 +1,4 @@
+#include <cstdint>
 #ifndef __STATTYPE_H
 #define __STATTYPE_H
 
@@ -34,6 +35,9 @@ typedef std::numeric_limits<Counter> CounterLimits;
 class StatBase;
 extern std::vector<StatBase*> all_stats;
 void reset_stats();
+
+
+
 
 // Flags
 const uint16_t init      = 0x00000001;
@@ -111,12 +115,33 @@ class StatList {
       }
     }
   }
+
+  // PARL
+  // Save current list size as a checkpoint (call before creating Processor).
+  size_t checkpoint() const { return list.size(); }
+  // Remove all stats added after the checkpoint (call after Processor destructs).
+  void restore(size_t n) { if (n < list.size()) list.resize(n); }
+
   ~StatList() {
     stat_output.close();
   }
 };
 
 extern StatList statlist;
+
+
+// Save/restore both all_stats and statlist to a checkpoint position.
+// Call checkpoint() after creating persistent objects (HMMMemory),
+// then restore(n) before each new episode to drop dangling Processor stats.
+inline size_t stats_checkpoint(const StatList& sl) {
+    // all_stats and statlist grow in lockstep (every StatBase adds to both).
+    (void)sl;
+    return all_stats.size();
+}
+inline void stats_restore(size_t n, StatList& sl) {
+    if (n < all_stats.size()) all_stats.resize(n);
+    sl.restore(n);
+}
 
 template<class Derived>
 class Stat : public StatBase {

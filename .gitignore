@@ -1,7 +1,36 @@
+# ── Build artifacts ──────────────────────────────────────────────────────────
+obj/
+ramulator
+ramulator.dSYM/
+*.o
+*.a
 *.swp
 
-# Compiled Object files
-obj/
+# ── Experiment results (too large for git) ────────────────────────────────────
+results/
+figures/
 
-# Compiled target executable files
-ramulator
+# ── CPU traces (too large + SPEC CPU2006 license) ─────────────────────────────
+cputraces_decompressed/
+# Note: cputraces/*.gz are also excluded — obtain from your SPEC CPU2006 install
+cputraces/
+
+# ── Learned weights (experiment-specific binaries) ───────────────────────────
+dqn_weights_*.bin
+parl_qtable_*.bin
+
+# ── Generated sweep configs (reproducible via gen_*.py) ──────────────────────
+configs/hptune/
+configs/reward_sweep/
+
+# ── Archives ──────────────────────────────────────────────────────────────────
+*.tar.gz
+*.zip
+
+# ── macOS metadata ────────────────────────────────────────────────────────────
+.DS_Store
+*.inetloc
+
+# ── Python cache ─────────────────────────────────────────────────────────────
+__pycache__/
+*.pyc

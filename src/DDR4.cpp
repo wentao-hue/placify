@@ -15,6 +15,8 @@ map<string, enum DDR4::Org> DDR4::org_map = {
     {"DDR4_2Gb_x4", DDR4::Org::DDR4_2Gb_x4}, {"DDR4_2Gb_x8", DDR4::Org::DDR4_2Gb_x8}, {"DDR4_2Gb_x16", DDR4::Org::DDR4_2Gb_x16},
     {"DDR4_4Gb_x4", DDR4::Org::DDR4_4Gb_x4}, {"DDR4_4Gb_x8", DDR4::Org::DDR4_4Gb_x8}, {"DDR4_4Gb_x16", DDR4::Org::DDR4_4Gb_x16},
     {"DDR4_8Gb_x4", DDR4::Org::DDR4_8Gb_x4}, {"DDR4_8Gb_x8", DDR4::Org::DDR4_8Gb_x8}, {"DDR4_8Gb_x16", DDR4::Org::DDR4_8Gb_x16},
+    // new added
+    {"DDR4_HMM_4MB",  DDR4::Org::DDR4_HMM_4MB},
     {"DDR4_HMM_8MB",  DDR4::Org::DDR4_HMM_8MB},
     {"DDR4_HMM_16MB", DDR4::Org::DDR4_HMM_16MB},
     {"DDR4_HMM_32MB", DDR4::Org::DDR4_HMM_32MB},
@@ -27,7 +29,8 @@ map<string, enum DDR4::Speed> DDR4::speed_map = {
     {"DDR4_1866M", DDR4::Speed::DDR4_1866M}, {"DDR4_1866N", DDR4::Speed::DDR4_1866N},
     {"DDR4_2133P", DDR4::Speed::DDR4_2133P}, {"DDR4_2133R", DDR4::Speed::DDR4_2133R},
     {"DDR4_2400R", DDR4::Speed::DDR4_2400R}, {"DDR4_2400U", DDR4::Speed::DDR4_2400U},
-    {"DDR4_3200",  DDR4::Speed::DDR4_3200},
+    {"DDR4_3200", DDR4::Speed::DDR4_3200},
+    // new added
     {"DDR4_HMM_DRAM", DDR4::Speed::DDR4_HMM_DRAM},
     {"DDR4_HMM_SCM",  DDR4::Speed::DDR4_HMM_SCM},
 };

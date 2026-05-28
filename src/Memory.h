@@ -41,6 +41,7 @@ public:
     virtual void record_core(int coreid) = 0;
     virtual void set_high_writeq_watermark(const float watermark) = 0;
     virtual void set_low_writeq_watermark(const float watermark) = 0;
+    virtual void set_bubble_count(long cnt) {}
 };
 
 template <class T, template<typename> class Controller = Controller >
@@ -305,18 +306,18 @@ public:
 
     bool send(Request req)
     {
-        req.addr_vec.resize(addr_bits.size());
-        long addr = req.addr;
-        int coreid = req.coreid;
+        req.addr_vec.resize(addr_bits.size()); // addr_vec存储拆解后的物理地址 channel, rank, bank, row, col
+        long addr = req.addr; // 拿到请求的虚拟地址
+        int coreid = req.coreid; // 发起的核心ID
 
         // Each transaction size is 2^tx_bits, so first clear the lowest tx_bits bits
-        clear_lower_bits(addr, tx_bits);
+        clear_lower_bits(addr, tx_bits); // 地址最低位清零，保证对齐到一个完整的DRAM传输宽度 why?
 
-        if (use_mapping_file){
+        if (use_mapping_file){ // 使用外部映射规则 
             apply_mapping(addr, req.addr_vec);
         }
-        else {
-            switch(int(type)){
+        else { // 把物理地址翻译成 DRAM 层次结构的各级编号
+            switch(int(type)){ // 按照映射规则 将把物理地址切成 channel、rank、bank、row、column 等位段，放入 req.addr_vec
                 case int(Type::ChRaBaRoCo):
                     for (int i = addr_bits.size() - 1; i >= 0; i--)
                         req.addr_vec[i] = slice_lower_bits(addr, addr_bits[i]);
@@ -331,15 +332,15 @@ public:
                     assert(false);
             }
         }
-
-        if(ctrls[req.addr_vec[0]]->enqueue(req)) {
+        // 根据地址中的channel选择对应的controller
+        if(ctrls[req.addr_vec[0]]->enqueue(req)) { // 入队controller
             // tally stats here to avoid double counting for requests that aren't enqueued
             ++num_incoming_requests;
-            if (req.type == Request::Type::READ) {
+            if (req.type == Request::Type::READ) { // 读请求
               ++num_read_requests[coreid];
               ++incoming_read_reqs_per_channel[req.addr_vec[int(T::Level::Channel)]];
             }
-            if (req.type == Request::Type::WRITE) {
+            if (req.type == Request::Type::WRITE) { // 写请求
               ++num_write_requests[coreid];
             }
             ++incoming_requests_per_channel[req.addr_vec[int(T::Level::Channel)]];
@@ -504,6 +505,9 @@ public:
         ctrl->set_low_writeq_watermark(watermark);
     }
 
+    // PARL
+    virtual void set_bubble_count(long cnt) {}   // default no-op; HMMMemory overrides
+
     void finish(void) {
       dram_capacity = max_address;
       int *sz = spec->org_entry.count;
@@ -520,34 +524,34 @@ public:
       in_queue_write_req_num_avg = in_queue_write_req_num_sum.value() / dram_cycles;
     }
 
-    long page_allocator(long addr, int coreid) {
-        long virtual_page_number = addr >> 12;
+    long page_allocator(long addr, int coreid) { // virtual addr, coreid 
+        long virtual_page_number = addr >> 12; // 4KB page offset
 
         switch(int(translation)) {
-            case int(Translation::None): {
+            case int(Translation::None): { // physical addr == virtual addr
               return addr;
             }
             case int(Translation::Random): {
                 auto target = make_pair(coreid, virtual_page_number);
-                if(page_translation.find(target) == page_translation.end()) {
+                if(page_translation.find(target) == page_translation.end()) { 
                     // page doesn't exist, so assign a new page
                     // make sure there are physical pages left to be assigned
 
                     // if physical page doesn't remain, replace a previous assigned
                     // physical page.
                     if (!free_physical_pages_remaining) {
-                      physical_page_replacement++;
-                      long phys_page_to_read = lrand() % free_physical_pages.size();
-                      assert(free_physical_pages[phys_page_to_read] != -1);
-                      page_translation[target] = phys_page_to_read;
+                      physical_page_replacement++; 
+                      long phys_page_to_read = lrand() % free_physical_pages.size(); // 随机选择一个已经分配的物理页
+                      assert(free_physical_pages[phys_page_to_read] != -1); // 确保选择的page已经被分配
+                      page_translation[target] = phys_page_to_read; // 把target映射到这个物理页
                     } else {
                         // assign a new page
-                        long phys_page_to_read = lrand() % free_physical_pages.size();
+                        long phys_page_to_read = lrand() % free_physical_pages.size(); // 随机选择一个物理页
                         // if the randomly-selected page was already assigned
-                        if(free_physical_pages[phys_page_to_read] != -1) {
+                        if(free_physical_pages[phys_page_to_read] != -1) { 
                             long starting_page_of_search = phys_page_to_read;
 
-                            do {
+                            do { /// 如果选中的页已经被分配了，顺序查找下一个空闲页，直到找到一个空闲页或者回到起点
                                 // iterate through the list until we find a free page
                                 // TODO: does this introduce serious non-randomness?
                                 ++phys_page_to_read;
@@ -558,14 +562,14 @@ public:
 
                         assert(free_physical_pages[phys_page_to_read] == -1);
 
-                        page_translation[target] = phys_page_to_read;
-                        free_physical_pages[phys_page_to_read] = coreid;
+                        page_translation[target] = phys_page_to_read; 
+                        free_physical_pages[phys_page_to_read] = coreid; // 标记物理页已经被coreid占用
                         --free_physical_pages_remaining;
                     }
                 }
 
                 // SAUGATA TODO: page size should not always be fixed to 4KB
-                return (page_translation[target] << 12) | (addr & ((1 << 12) - 1));
+                return (page_translation[target] << 12) | (addr & ((1 << 12) - 1)); // 返回完整的物理地址
             }
             default:
                 assert(false);

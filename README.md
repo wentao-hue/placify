@@ -1,3 +1,8 @@
+> **This fork adds DQN-based page placement for Hybrid Main Memory (HMM = DRAM + SCM).**
+> See the [DQN Extension](#dqn-extension-hybrid-memory-page-placement) section below for build and run instructions.
+
+---
+
 We have released an updated version of Ramulator, called [Ramulator 2.0](https://github.com/CMU-SAFARI/ramulator2), in August 2023. Ramulator 2.0 is easier to use, extend, and modify. It also has support for the latest DRAM standards at the time (e.g., DDR5, LPDDR5, HBM3 GDDR6). We suggest that you use Ramulator 2.0 and welcome your feedback and bug/issue reports.
 
 # Ramulator: A DRAM Simulator
@@ -228,3 +233,83 @@ thank the anonymous reviewers for feedback. This work was
 supported by NSF, SRC, and gifts from our industrial partners,
 including Google, Intel, Microsoft, Nvidia, Samsung, Seagate
 and VMware.
+
+---
+
+## DQN Extension: Hybrid Memory Page Placement
+
+This fork extends Ramulator with a **Deep Q-Network (DQN) page placement policy** for
+Hybrid Main Memory systems (DRAM tier + SCM tier).
+
+### New / Modified Files
+
+| File | Description |
+|------|-------------|
+| `src/DQNAgent.h` | DQN agent — 5→64→64→2 MLP, Adam, experience replay, target network |
+| `src/HMMMemory.h` | HMM memory controller with DQN/PARL/baseline policy dispatch |
+| `src/Main.cpp` | Episode loop, checkpoint, config injection |
+| `configs/HMM-{8,16,32,64}MB.cfg` | DQN configs with tuned hyperparameters |
+| `configs/HMM-{8,16,32,64}MB-v3.cfg` | Extended training (800 ep) for omnetpp/astar |
+
+### Build
+
+```bash
+# Linux (server)
+make -j$(nproc) CXX=g++ ramulator
+
+# macOS
+make -j$(sysctl -n hw.logicalcpu) CXX=clang++ ramulator
+```
+
+### Prepare Traces
+
+Traces are **not included** (SPEC CPU2006 license).
+Decompress your own `.gz` traces into `cputraces/`:
+
+```bash
+mkdir -p cputraces_decompressed
+for wl in 429.mcf 456.hmmer 462.libquantum 433.milc 450.soplex 471.omnetpp 473.astar 436.cactusADM; do
+    gunzip -c cputraces/${wl}.gz > cputraces_decompressed/${wl}
+done
+```
+
+### Run Experiments
+
+```bash
+# DQN (4 sizes × 8 workloads = 32 experiments, 400 episodes each)
+./run_dqn.sh
+
+# Baselines (dram-first / random / round-robin / parl / limited / unlimited)
+./run_experiments.sh
+./run_parl.sh
+
+# Targeted retraining for omnetpp + astar (800 episodes)
+./run_dqn_targeted.sh
+```
+
+### Hyperparameter Tuning (optional, already done)
+
+```bash
+python3 gen_hptune_configs.py    # generate L81 OA configs
+./run_hptune.sh                  # 81 experiments on soplex
+
+python3 gen_reward_sweep_configs.py   # 11×11 reward sweep
+./run_reward_sweep.sh
+```
+
+### DQN State Space (5D)
+
+| Feature | Description | Normalisation |
+|---------|-------------|---------------|
+| f[0] | Request type (read=0, write=1) | — |
+| f[1] | CPU stall intensity | log(1+x) / log(501) |
+| f[2] | DRAM free capacity ratio | free / total |
+| f[3] | DRAM queue depth | depth / 64 |
+| f[4] | SCM queue depth | depth / 64 |
+
+### Tuned Hyperparameters
+
+```
+lr=1e-4  γ=0.9  batch=32  buf=5000  α=10  β=0  γ_r=0.01
+epsilon_decay=0.01  target_freq=100  episodes=400
+```

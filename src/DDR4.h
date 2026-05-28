@@ -28,7 +28,15 @@ public:
         Channel, Rank, BankGroup, Bank, Row, Column, MAX
     };
     
-    static std::string level_str [int(Level::MAX)];
+    /***
+     * Channel：逻辑上的总线接口（CPU侧控制器对应）
+        Rank：内存条上的独立芯片组，通常一个 DIMM 上有多个 Rank
+        BankGroup：DDR4 特有的 bank group
+        Bank：存储块组，内部行列存储
+        Row：逻辑行
+        Column：逻辑列
+     */
+    static std::string level_str [int(Level::MAX)]; // 保存每个层次的名字
 
     /* Command */
     enum class Command : int
@@ -44,6 +52,16 @@ public:
         "RD",  "WR",  "RDA",  "WRA", 
         "REF", "PDE", "PDX",  "SRE", "SRX"
     };
+
+    /**
+     * ACT：Activate，打开一行
+        PRE / PREA：Precharge / Precharge All，关闭行
+        RD / WR：读写
+        RDA / WRA：读写自动关闭
+        REF：刷新
+        PDE / PDX：Power-down
+        SRE / SRX：Self-refresh
+     */
 
     Level scope[int(Command::MAX)] = {
         Level::Row,    Level::Bank,   Level::Rank,   
@@ -105,13 +123,23 @@ public:
         State::MAX, State::PowerUp, State::MAX, State::Closed, State::Closed, State::MAX
     };
 
+    /**
+     * 描述每个层次的初始状态（start[int(Level::MAX)]）：
+        Row 初始 Closed
+        Bank 初始 Closed
+        Rank 初始 PowerUp
+        Channel 无状态（MAX）
+     */
+
     /* Translate */
+    // 将高层 Request 类型（READ/WRITE/REFRESH 等）映射为 DDR4 的命令
     Command translate[int(Request::Type::MAX)] = {
         Command::RD,  Command::WR,
         Command::REF, Command::PDE, Command::SRE
     };
-
+   
     /* Prereq */
+    // 执行命令前需要先执行的命令（如访问 Row 前必须先 ACT）
     function<Command(DRAM<DDR4>*, Command cmd, int)> prereq[int(Level::MAX)][int(Command::MAX)];
 
     // SAUGATA: added function object container for row hit status
@@ -120,6 +148,14 @@ public:
     function<bool(DRAM<DDR4>*, Command cmd, int)> rowopen[int(Level::MAX)][int(Command::MAX)];
 
     /* Timing */
+    // 时序
+    /**
+     * 描述 DDR4 时序约束，如：
+        CL（CAS Latency）
+        RCD（Row-to-Column Delay）
+        RP（Row Precharge）
+        dist 表示命令间隔的目标层次，val 是周期数
+     */
     struct TimingEntry
     {
         Command cmd;
@@ -140,8 +176,9 @@ public:
         DDR4_8Gb_x4,   DDR4_8Gb_x8,   DDR4_8Gb_x16,
         // HMM custom sizes: max_address = channel_width/8 * 4BG * 4banks * rows * 1024cols
         // After set_channel_number(1), set_rank_number(1):
-        //   8MB  => rows=64,  16MB => rows=128, 32MB => rows=256, 64MB => rows=512
+        //   4MB  => rows=32,  8MB  => rows=64,  16MB => rows=128, 32MB => rows=256, 64MB => rows=512
         //   4GB  => rows=32768 (same die as DDR4_4Gb_x8)
+        DDR4_HMM_4MB,
         DDR4_HMM_8MB,
         DDR4_HMM_16MB,
         DDR4_HMM_32MB,
@@ -159,10 +196,11 @@ public:
         {4<<10,  4, {0, 0, 4, 4, 1<<16, 1<<10}}, {4<<10,  8, {0, 0, 4, 4, 1<<15, 1<<10}}, {4<<10, 16, {0, 0, 2, 4, 1<<15, 1<<10}},
         {8<<10,  4, {0, 0, 4, 4, 1<<17, 1<<10}}, {8<<10,  8, {0, 0, 4, 4, 1<<16, 1<<10}}, {8<<10, 16, {0, 0, 2, 4, 1<<16, 1<<10}},
         // HMM DRAM tiers (rows chosen to hit target capacity with 1ch/1rank/4BG/4banks/1024cols)
-        {0, 8, {0, 0, 4, 4,    64, 1<<10}},  // DDR4_HMM_8MB
-        {0, 8, {0, 0, 4, 4,   128, 1<<10}},  // DDR4_HMM_16MB
-        {0, 8, {0, 0, 4, 4,   256, 1<<10}},  // DDR4_HMM_32MB
-        {0, 8, {0, 0, 4, 4,   512, 1<<10}},  // DDR4_HMM_64MB
+        {2<<10, 8, {0, 0, 4, 4,    32, 1<<10}},  // DDR4_HMM_4MB
+        {2<<10, 8, {0, 0, 4, 4,    64, 1<<10}},  // DDR4_HMM_8MB
+        {2<<10, 8, {0, 0, 4, 4,   128, 1<<10}},  // DDR4_HMM_16MB
+        {2<<10, 8, {0, 0, 4, 4,   256, 1<<10}},  // DDR4_HMM_32MB
+        {2<<10, 8, {0, 0, 4, 4,   512, 1<<10}},  // DDR4_HMM_64MB
         {4<<10, 8, {0, 0, 4, 4, 1<<15, 1<<10}},  // DDR4_HMM_4GB (SCM, = DDR4_4Gb_x8 die)
     }, org_entry;
 
@@ -177,9 +215,9 @@ public:
         DDR4_2133P, DDR4_2133R,
         DDR4_2400R, DDR4_2400U,
         DDR4_3200,
-        // HMM timing presets (PARL paper Table 5, both at DDR4-2400 clock)
-        DDR4_HMM_DRAM,  // CL=18 RCD=18 RP=18 WR=18 CWL=12 FAW=26 RAS=39
-        DDR4_HMM_SCM,   // CL=66 RCD=66 RP=18 WR=180 CWL=12 FAW=104 RAS=66
+        // HMM timing presets (PARL paper Table 4, both at DDR4-2400 clock)
+        DDR4_HMM_DRAM, // CL=18 RCD=18 RP=18 WR=18 CWL=12 FAW=26 RAS=39
+        DDR4_HMM_SCM, // CL=66 RCD=66 RP=18 WR=180 CWL=12 FAW=104 RAS=66
         MAX
     };
 

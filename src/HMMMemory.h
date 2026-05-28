@@ -4,22 +4,8 @@
 /*
  * HMMMemory — Hybrid Main Memory (DRAM + SCM) for the PARL paper.
  *
- * Wraps two independent Controller<DDR4> instances, one for DRAM and one for
- * SCM.  Implements MemoryBase so it can be dropped into Ramulator's main loop
- * in place of Memory<DDR4>.
- *
- * Page placement decisions are delegated to an external PARL agent via two
- * std::function callbacks:
- *   parl_decide  — called on first access; returns 0 (DRAM) or 1 (SCM).
- *   parl_update  — called when a request completes with (latency, page_fault, next_state).
- *
- * Typical construction via HMMMemory::create():
- *
- *   auto* hmm = HMMMemory::create(
- *       configs,
- *       DDR4::Org::DDR4_HMM_16MB, DDR4::Speed::DDR4_HMM_DRAM,
- *       DDR4::Org::DDR4_HMM_4GB,  DDR4::Speed::DDR4_HMM_SCM,
- *       parl_decide_fn, parl_update_fn);
+ * Wraps two independent Controller<DDR4> instances.
+ * Page placement decisions are made by PARLAgent (Q-table RL).
  */
 
 #include "Memory.h"
@@ -28,44 +14,49 @@
 #include "DRAM.h"
 #include "PageTable.h"
 #include "Config.h"
+#include "PARLAgent.h"   // defines PARLState + PARLAgent
+#include "DQNAgent.h"    // defines DQNState  + DQNAgent
 
 #include <vector>
 #include <functional>
 #include <cassert>
 #include <cmath>
+#include <unordered_map>
+#include <climits>
 
 namespace ramulator {
 
 // Delay injected for page faults (memory clock cycles, PARL paper §5.1.2)
 static const int PAGE_FAULT_DELAY = 2000;
 
-// State visible to the PARL agent at each placement decision.
-struct PARLState {
-    long  vaddr;
-    int   req_type;    // int(Request::Type::READ) or WRITE
-    float dram_util;   // DRAM utilisation [0,1]
-    float scm_util;    // SCM utilisation  [0,1]
-    int   coreid;
-};
+// 驱逐迁移开销：读 DRAM 页 + 写 SCM 页，约 1000 cycles
+static const int MIGRATION_PENALTY_CYCLES = 1000;
 
 // -------------------------------------------------------------------------
 class HMMMemory : public MemoryBase {
 public:
+    
+    // ---- Policy --------------------------------------------------------
+    enum class Policy {
+        PARL,
+        DQN,
+        DRAM_FIRST,
+        RANDOM,
+        ROUND_ROBIN
+    };
+    Policy policy = Policy::PARL;
+
     // ---- Construction / destruction ------------------------------------
 
-    // Primary constructor: takes ownership of the two controllers.
-    // dram_cap / scm_cap are the usable byte capacities exposed to the PageTable.
     HMMMemory(Controller<DDR4>* dram_c,
               Controller<DDR4>* scm_c,
               long dram_cap,
               long scm_cap,
-              std::function<int(const PARLState&)>              decide_fn,
-              std::function<void(long, bool, const PARLState&)> update_fn)
-        : dram_ctrl(dram_c),
-          scm_ctrl(scm_c),
+              PARLAgent* parl_agent  = nullptr,
+              DQNAgent*  dqn_agent   = nullptr)
+        : dram_ctrl(dram_c), scm_ctrl(scm_c),
           page_table(dram_cap, scm_cap),
-          parl_decide(decide_fn),
-          parl_update(update_fn)
+          parl(parl_agent), dqn(dqn_agent)
     {
         init_addr_bits(dram_ctrl->channel->spec, dram_addr_bits, dram_tx_bits);
         init_addr_bits(scm_ctrl->channel->spec,  scm_addr_bits,  scm_tx_bits);
@@ -74,18 +65,16 @@ public:
     ~HMMMemory() override {
         delete dram_ctrl;
         delete scm_ctrl;
-        // DDR4 specs and DRAM<DDR4> channels are deleted by the controllers.
     }
 
-    // Convenience factory: builds the full DRAM and SCM channels + controllers.
+    // Convenience factory
     static HMMMemory* create(
             const Config&  configs,
             DDR4::Org      dram_org,
             DDR4::Speed    dram_speed,
             DDR4::Org      scm_org,
             DDR4::Speed    scm_speed,
-            std::function<int(const PARLState&)>              decide_fn = nullptr,
-            std::function<void(long, bool, const PARLState&)> update_fn = nullptr)
+            PARLAgent*     agent = nullptr)
     {
         auto* dram_spec = make_spec(dram_org, dram_speed, 1, 1);
         auto* scm_spec  = make_spec(scm_org,  scm_speed,  1, 1);
@@ -96,11 +85,31 @@ public:
         auto* dram_chan = new DRAM<DDR4>(dram_spec, DDR4::Level::Channel);
         auto* scm_chan  = new DRAM<DDR4>(scm_spec,  DDR4::Level::Channel);
 
-        auto* dram_ctrl = new Controller<DDR4>(configs, dram_chan);
-        auto* scm_ctrl  = new Controller<DDR4>(configs, scm_chan);
+        auto* dc = new Controller<DDR4>(configs, dram_chan);
+        auto* sc = new Controller<DDR4>(configs, scm_chan);
 
-        return new HMMMemory(dram_ctrl, scm_ctrl, dram_cap, scm_cap,
-                             decide_fn, update_fn);
+        return new HMMMemory(dc, sc, dram_cap, scm_cap,
+                             agent, nullptr);
+    }
+
+    // Factory for DQN policy
+    static HMMMemory* create_dqn(
+            const Config&  configs,
+            DDR4::Org      dram_org,
+            DDR4::Speed    dram_speed,
+            DDR4::Org      scm_org,
+            DDR4::Speed    scm_speed,
+            DQNAgent*      agent)
+    {
+        auto* dram_spec = make_spec(dram_org, dram_speed, 1, 1);
+        auto* scm_spec  = make_spec(scm_org,  scm_speed,  1, 1);
+        long  dram_cap  = compute_capacity(dram_spec);
+        long  scm_cap   = compute_capacity(scm_spec);
+        auto* dram_chan  = new DRAM<DDR4>(dram_spec, DDR4::Level::Channel);
+        auto* scm_chan   = new DRAM<DDR4>(scm_spec,  DDR4::Level::Channel);
+        auto* dc = new Controller<DDR4>(configs, dram_chan);
+        auto* sc = new Controller<DDR4>(configs, scm_chan);
+        return new HMMMemory(dc, sc, dram_cap, scm_cap, nullptr, agent);
     }
 
     // ---- MemoryBase interface ------------------------------------------
@@ -118,31 +127,30 @@ public:
     bool send(Request req) override {
         ++total_requests;
         const long vaddr = req.addr;
+        const long vpn   = vaddr >> PAGE_SHIFT;
 
+        last_eviction = false;  // 每次新请求重置
         bool is_page_fault = false;
-        if (!page_table.exists(vaddr)) {
+        if (!page_table.exists(vaddr))
             is_page_fault = place_page(req, vaddr);
-        }
+
+        // 更新 LRU 时间戳（place_page 之后，设备已确定）
+        page_last_access[vpn] = num_cycles;
 
         const int  dev   = page_table.get_device(vaddr);
         const long paddr = page_table.get_physical(vaddr);
 
-        // Build device-local addr_vec.
         if (dev == 0)
             translate_addr(paddr, dram_addr_bits, dram_tx_bits, req.addr_vec);
         else
             translate_addr(paddr, scm_addr_bits,  scm_tx_bits,  req.addr_vec);
 
-        // Wrap callback so PARL sees latency + page-fault status on completion.
-        wrap_callback(req, vaddr, is_page_fault);
+        wrap_callback(req, vaddr, is_page_fault, last_eviction);
 
-        // Enqueue into the target controller.
         Controller<DDR4>* ctrl = (dev == 0) ? dram_ctrl : scm_ctrl;
         bool enqueued = ctrl->enqueue(req);
         if (!enqueued) return false;
 
-        // Inject page-fault delay into arrive time now that the controller has
-        // stamped it (Controller::enqueue sets req.arrive = clk).
         if (is_page_fault)
             inject_fault_delay(ctrl, req.addr, req.type);
 
@@ -151,7 +159,7 @@ public:
     }
 
     int pending_requests() override {
-        return queue_depth(dram_ctrl) + queue_depth(scm_ctrl);
+        return get_queue_depth(dram_ctrl) + get_queue_depth(scm_ctrl);
     }
 
     void finish(void) override {
@@ -159,7 +167,6 @@ public:
         scm_ctrl->finish(scm_requests,  num_cycles);
     }
 
-    // Identity mapping: page placement is handled inside send().
     long page_allocator(long addr, int /*coreid*/) override { return addr; }
 
     void record_core(int coreid) override {
@@ -175,123 +182,313 @@ public:
         dram_ctrl->set_low_writeq_watermark(wm);
         scm_ctrl->set_low_writeq_watermark(wm);
     }
+    void set_bubble_count(long cnt) override { last_bubble_cnt = cnt; }
 
     // ---- Statistics accessors -----------------------------------------
-    long get_total_requests() const { return total_requests;  }
-    long get_dram_requests()  const { return dram_requests;   }
-    long get_scm_requests()   const { return scm_requests;    }
-    long get_page_faults()    const { return page_faults;     }
-    long get_num_cycles()     const { return num_cycles;      }
+    long get_total_requests() const { return total_requests; }
+    long get_dram_requests()  const { return dram_requests;  }
+    long get_scm_requests()   const { return scm_requests;   }
+    long get_page_faults()    const { return page_faults;    }
+    long get_num_cycles()     const { return num_cycles;     }
+    double get_avg_latency()  const {
+        return completed_reqs > 0 ? double(total_latency) / completed_reqs : 0.0;
+    }
+    long get_eviction_count() const { return eviction_count; }
 
-    // Direct access to underlying controllers for external stat collection.
     Controller<DDR4>* dram_controller() const { return dram_ctrl; }
     Controller<DDR4>* scm_controller()  const { return scm_ctrl;  }
+
+    // Public so it can be called from the wrap_callback lambda
+    static int get_queue_depth(Controller<DDR4>* c) {
+        return c->readq.size() + c->writeq.size() +
+               c->otherq.size() + c->actq.size() +
+               int(c->pending.size());
+    }
+
+    // Reset simulation state between episodes.
+    // Clears PageTable, queues, counters — but keeps controllers alive
+    // so Stats raw pointers remain valid (avoids segfault on episode 2+).
+    void reset() {
+        // Reset page table mappings (keeps same capacities)
+        page_table.reset();
+        rr_counter = 0;
+
+        // Reset counters
+        total_requests = dram_requests = scm_requests = 0;
+        page_faults = num_cycles = last_bubble_cnt = 0;
+        total_latency = completed_reqs = eviction_count = 0;
+        last_eviction = false;
+        page_last_access.clear();
+
+        // Drain controller queues
+        dram_ctrl->readq.q.clear();
+        dram_ctrl->writeq.q.clear();
+        dram_ctrl->otherq.q.clear();
+        dram_ctrl->actq.q.clear();
+        dram_ctrl->pending.clear();
+        scm_ctrl->readq.q.clear();
+        scm_ctrl->writeq.q.clear();
+        scm_ctrl->otherq.q.clear();
+        scm_ctrl->actq.q.clear();
+        scm_ctrl->pending.clear();
+
+        // Reset DRAM node states (Opened rows → Closed, etc.)
+        reset_node(dram_ctrl->channel);
+        reset_node(scm_ctrl->channel);
+
+
+        // Reset RowTable: tracks which rows are currently open per bank.
+        // Must be cleared to match the DRAM tree (reset to all-Closed above),
+        // otherwise episode 2's scheduler sees stale open-row entries → assert.
+        dram_ctrl->rowtable->table.clear();
+        scm_ctrl->rowtable->table.clear();
+        if (parl) parl->pending.clear();
+        if (dqn)  dqn->clear_pending();
+    }
 
 private:
     // ---- Members -------------------------------------------------------
     Controller<DDR4>* dram_ctrl;
     Controller<DDR4>* scm_ctrl;
     PageTable         page_table;
+    PARLAgent*        parl;
+    DQNAgent*         dqn;
 
     std::vector<int> dram_addr_bits, scm_addr_bits;
     int              dram_tx_bits,   scm_tx_bits;
 
-    std::function<int(const PARLState&)>              parl_decide;
-    std::function<void(long, bool, const PARLState&)> parl_update;
+    long last_bubble_cnt = 0;
+    long rr_counter      = 0;
+    long total_requests  = 0;
+    long dram_requests   = 0;
+    long scm_requests    = 0;
+    long page_faults     = 0;
+    long num_cycles      = 0;
+    long total_latency   = 0;
+    long completed_reqs  = 0;
+    long eviction_count  = 0;
 
-    long total_requests = 0;
-    long dram_requests  = 0;
-    long scm_requests   = 0;
-    long page_faults    = 0;
-    long num_cycles     = 0;
+    // LRU 追踪：vpn → 最后访问的 cycle（用于挑选驱逐victim）
+    std::unordered_map<long, long> page_last_access;
+    // 当前请求是否触发了驱逐（传给 reward 函数的 I_evict）
+    bool last_eviction   = false;
 
     // ---- Helpers -------------------------------------------------------
 
+    // Recursively reset DRAM node state (Closed) and row_state map
+    static void reset_node(DRAM<DDR4>* node) {
+        node->state = node->spec->start[int(node->level)];
+        node->row_state.clear();
+        for (auto* child : node->children)
+            reset_node(child);
+    }
+
+    // 找 LRU DRAM 页并驱逐到 SCM，返回是否成功
+    bool evict_lru_to_scm() {
+        if (!page_table.scm_has_space()) return false;
+
+        long victim_vpn  = -1;
+        long oldest_time = LONG_MAX;
+
+        // 遍历所有已映射的 DRAM 页，找最久未访问的
+        // （PageTable 内部 table 是 private，通过 get_device 间接查）
+        for (auto& [vpn, t] : page_last_access) {
+            if (page_table.exists(vpn << PAGE_SHIFT) &&
+                page_table.get_device(vpn << PAGE_SHIFT) == 0 &&
+                t < oldest_time) {
+                oldest_time = t;
+                victim_vpn  = vpn;
+            }
+        }
+        if (victim_vpn == -1) return false;
+
+        bool ok = page_table.remap_to_scm(victim_vpn);
+        if (ok) {
+            ++eviction_count;
+            num_cycles += MIGRATION_PENALTY_CYCLES;  // 模拟迁移开销
+            last_eviction = true;
+        }
+        return ok;
+    }
+
+    // Build 5D DQNState from live system data
+    DQNState observe_dqn(int req_type) const {
+        DQNState s;
+        s.set(req_type,
+              last_bubble_cnt,
+              page_table.get_free_dram_pages(),
+              page_table.dram_capacity / PAGE_SIZE,
+              get_queue_depth(dram_ctrl),
+              get_queue_depth(scm_ctrl));
+        return s;
+    }
+
+    // Build the full 14-bit PARLState from live system data
+    PARLState observe(int req_type, bool page_fault) const {
+        PARLState s;
+        s.req_type   = req_type;
+        s.bubble_cnt = last_bubble_cnt;
+        s.free_dram  = page_table.get_free_dram_pages();
+        s.total_dram = page_table.dram_capacity / PAGE_SIZE;
+        s.free_scm   = page_table.get_free_scm_pages();
+        s.total_scm  = page_table.scm_capacity  / PAGE_SIZE;
+        s.dram_queue = get_queue_depth(dram_ctrl);
+        s.scm_queue  = get_queue_depth(scm_ctrl);
+        s.page_fault = page_fault;
+        return s;
+    }
+
+    // Decide device for a new virtual page, map it, return true on page fault.
+    // bool place_page(const Request& req, long vaddr) {
+    //     PARLState state = observe(int(req.type), false);
+    //     int device = parl ? parl->decide(vaddr, state) : 1;  // default: SCM
+
+    //     bool fault = !page_table.dram_has_space() && !page_table.scm_has_space();
+    //     if (fault) {
+    //         ++page_faults;
+    //         device = 1;
+    //     } else if (device == 0 && !page_table.dram_has_space()) {
+    //         device = 1;
+    //     } else if (device == 1 && !page_table.scm_has_space()) {
+    //         device = 0;
+    //     }
+
+    //     page_table.map(vaddr, device);
+    //     return fault;
+    // }
+
+
+
     // Decide device for a new virtual page, map it, return true on page fault.
     bool place_page(const Request& req, long vaddr) {
-        PARLState state;
-        state.vaddr     = vaddr;
-        state.req_type  = int(req.type);
-        state.dram_util = page_table.get_dram_utilization();
-        state.scm_util  = page_table.get_scm_utilization();
-        state.coreid    = req.coreid;
+        int device = 0;
 
-        int device = parl_decide ? parl_decide(state) : 1;  // default: SCM
+        switch (policy) {
+            case Policy::DRAM_FIRST:
+                device = page_table.dram_has_space() ? 0 : 1;
+                break;
 
-        // Page fault: total memory exhausted.
+            case Policy::RANDOM:
+                device = (std::rand() % 2);
+                break;
+
+            case Policy::ROUND_ROBIN:
+                device = (rr_counter++ % 2);
+                break;
+
+            case Policy::PARL:
+            default: {
+                PARLState state = observe(int(req.type), false);
+                device = parl ? parl->decide(vaddr, state) : 1;
+                break;
+            }
+
+            case Policy::DQN: {
+                DQNState state = observe_dqn(int(req.type));
+                device = dqn ? dqn->decide(vaddr, state) : 1;
+                break;
+            }
+        }
+        // 空间修正：agent 想放 DRAM 但满了 → 先驱逐一个 LRU 页腾出位置
+        if (device == 0 && !page_table.dram_has_space()) {
+            if (!evict_lru_to_scm()) {
+                // 驱逐失败（SCM 也满了）→ 退化到 SCM
+                device = 1;
+            }
+            // 驱逐成功后 DRAM 有空间了，继续放 DRAM
+        }
+
         bool fault = !page_table.dram_has_space() && !page_table.scm_has_space();
         if (fault) {
             ++page_faults;
-            device = 1;  // spill to SCM (eviction not modelled)
-        } else if (device == 0 && !page_table.dram_has_space()) {
-            device = 1;  // DRAM full, fall back to SCM
+            device = 1;
         } else if (device == 1 && !page_table.scm_has_space()) {
-            device = 0;  // SCM full, fall back to DRAM
+            device = 0;
         }
 
         page_table.map(vaddr, device);
         return fault;
     }
 
-    // Wrap req.callback so parl_update receives (latency, fault, next_state).
-    void wrap_callback(Request& req, long vaddr, bool fault) {
+
+    // Wrap req.callback so the active agent's complete() is called on finish.
+    void wrap_callback(Request& req, long vaddr, bool fault, bool evicted) {
         struct CBInfo {
-            std::function<void(Request&)>                      orig;
-            bool                                               fault;
-            long                                               vaddr;
-            int                                                coreid;
-            PageTable*                                         pt;
-            std::function<void(long, bool, const PARLState&)>  update;
+            std::function<void(Request&)> orig;
+            bool              fault;
+            bool              evicted;
+            long              vaddr;
+            const long*       bubble_cnt;
+            PageTable*        pt;
+            PARLAgent*        parl;
+            DQNAgent*         dqn;
+            Controller<DDR4>* dc;
+            Controller<DDR4>* sc;
+            long*             total_lat;
+            long*             completed;
         };
-        CBInfo info{req.callback, fault, vaddr, req.coreid, &page_table, parl_update};
+        CBInfo info{req.callback, fault, evicted, vaddr, &last_bubble_cnt,
+                    &page_table, parl, dqn, dram_ctrl, scm_ctrl,
+                    &total_latency, &completed_reqs};
 
         req.callback = [info](Request& r) mutable {
             info.orig(r);
-            if (info.update && r.depart > 0 && r.arrive > 0) {
-                long latency = r.depart - r.arrive;
-                // For PARL reward: fault shifts effective latency upward.
-                // reward = 1/latency (normal) or 1/latency - 1 (fault).
+            if (r.depart <= 0 || r.arrive <= 0) return;
+
+            long latency = r.depart - r.arrive;
+            *info.total_lat += latency;
+            ++(*info.completed);
+
+            if (info.parl) {
+                // PARL: PARLState next state
                 PARLState ns;
-                ns.vaddr     = info.vaddr;
-                ns.req_type  = int(r.type);
-                ns.dram_util = info.pt->get_dram_utilization();
-                ns.scm_util  = info.pt->get_scm_utilization();
-                ns.coreid    = info.coreid;
-                info.update(latency, info.fault, ns);
+                ns.req_type   = int(r.type);
+                ns.bubble_cnt = *info.bubble_cnt;
+                ns.free_dram  = info.pt->get_free_dram_pages();
+                ns.total_dram = info.pt->dram_capacity / PAGE_SIZE;
+                ns.free_scm   = info.pt->get_free_scm_pages();
+                ns.total_scm  = info.pt->scm_capacity  / PAGE_SIZE;
+                ns.dram_queue = HMMMemory::get_queue_depth(info.dc);
+                ns.scm_queue  = HMMMemory::get_queue_depth(info.sc);
+                ns.page_fault = info.fault;
+                info.parl->complete(info.vaddr, latency, info.fault, info.evicted, ns);
+            } else if (info.dqn) {
+                // DQN: DQNState next state
+                DQNState ns;
+                ns.set(int(r.type),
+                       *info.bubble_cnt,
+                       info.pt->get_free_dram_pages(),
+                       info.pt->dram_capacity / PAGE_SIZE,
+                       HMMMemory::get_queue_depth(info.dc),
+                       HMMMemory::get_queue_depth(info.sc));
+                info.dqn->complete(info.vaddr, latency, info.fault, info.evicted, ns);
             }
         };
     }
 
-    // After Controller::enqueue() stamps arrive = clk, add PAGE_FAULT_DELAY.
-    // Iterates the relevant queue from the back (the request was just pushed).
+    // Inject PAGE_FAULT_DELAY into the request that was just enqueued.
     static void inject_fault_delay(Controller<DDR4>* ctrl,
                                    long               vaddr,
                                    Request::Type      type)
     {
-        auto try_queue = [&](std::list<Request>& q) -> bool {
+        auto try_list = [&](std::list<Request>& q) -> bool {
             for (auto it = q.rbegin(); it != q.rend(); ++it) {
-                if (it->addr == vaddr) {
-                    it->arrive += PAGE_FAULT_DELAY;
-                    return true;
-                }
+                if (it->addr == vaddr) { it->arrive += PAGE_FAULT_DELAY; return true; }
             }
             return false;
         };
         auto try_deque = [&](std::deque<Request>& q) -> bool {
             for (auto it = q.rbegin(); it != q.rend(); ++it) {
-                if (it->addr == vaddr) {
-                    it->arrive += PAGE_FAULT_DELAY;
-                    return true;
-                }
+                if (it->addr == vaddr) { it->arrive += PAGE_FAULT_DELAY; return true; }
             }
             return false;
         };
 
         if (type == Request::Type::READ) {
-            if (try_queue(ctrl->readq.q))  return;
-            if (try_deque(ctrl->pending))  return;  // shortcut path
+            if (try_list(ctrl->readq.q))  return;
+            try_deque(ctrl->pending);
         } else {
-            if (try_queue(ctrl->writeq.q)) return;
+            try_list(ctrl->writeq.q);
         }
     }
 
@@ -304,8 +501,7 @@ private:
         for (int i = 0; i < levels; ++i)
             bits[i] = calc_log2(sz[i]);
         bits[levels - 1] -= calc_log2(spec->prefetch_size);
-        int tx = spec->prefetch_size * spec->channel_width / 8;
-        tx_bits = calc_log2(tx);
+        tx_bits = calc_log2(spec->prefetch_size * spec->channel_width / 8);
     }
 
     // RoBaRaCoCh layout (Ramulator default).
@@ -325,13 +521,11 @@ private:
 
     // ---- Factory helpers -----------------------------------------------
 
-    static DDR4* make_spec(DDR4::Org org, DDR4::Speed speed,
-                            int channels, int ranks)
-    {
-        auto* spec = new DDR4(org, speed);
-        spec->set_channel_number(channels);
-        spec->set_rank_number(ranks);
-        return spec;
+    static DDR4* make_spec(DDR4::Org org, DDR4::Speed speed, int ch, int rk) {
+        auto* s = new DDR4(org, speed);
+        s->set_channel_number(ch);
+        s->set_rank_number(rk);
+        return s;
     }
 
     static long compute_capacity(DDR4* spec) {
@@ -342,29 +536,14 @@ private:
         return cap;
     }
 
-    static int queue_depth(Controller<DDR4>* c) {
-        return c->readq.size() + c->writeq.size() +
-               c->otherq.size() + c->actq.size() +
-               int(c->pending.size());
-    }
-
-    // ---- Bit-manipulation utilities (same as Memory<T>) ---------------
-    static int calc_log2(int val) {
-        int n = 0;
-        while ((val >>= 1)) ++n;
-        return n;
-    }
+    // ---- Bit-manipulation utilities ------------------------------------
+    static int calc_log2(int val) { int n = 0; while (val >>= 1) ++n; return n; }
     static int slice_lower_bits(long& addr, int bits) {
-        if (bits == 0) return 0;
-        int v  = addr & ((1 << bits) - 1);
-        addr >>= bits;
-        return v;
+        if (!bits) return 0;
+        int v = addr & ((1 << bits) - 1); addr >>= bits; return v;
     }
-    static void clear_lower_bits(long& addr, int bits) {
-        addr >>= bits;
-    }
+    static void clear_lower_bits(long& addr, int bits) { addr >>= bits; }
 };
 
 } // namespace ramulator
-
 #endif // __HMM_MEMORY_H
