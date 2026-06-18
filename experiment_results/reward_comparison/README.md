@@ -10,6 +10,9 @@ This branch stores experiment outputs for comparing the previous DQN reward desi
 - `baseline-remote-new/`: server `dram-first` baseline used to normalize `new-ema`.
 - `summary.csv`: per-size, per-workload raw cycles and normalized slowdown.
 
+The corresponding code snapshots for both reward designs are stored in
+`reward_designs/` at the repository root.
+
 ## Mean Slowdown vs DRAM-First
 
 | DRAM size | Old DQN reward | New EMA reward | New - Old |
